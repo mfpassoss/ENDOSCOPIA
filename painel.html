@@ -114,6 +114,11 @@
       <div class="card oculto" id="formAgCard">
         <form id="formAg" autocomplete="off">
           <input type="hidden" id="agId">
+          <div id="fotoBox" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:12px">
+            <label class="btn ghost" for="agFoto" style="cursor:pointer;margin:0">📷 Ler pedido pela foto</label>
+            <input id="agFoto" type="file" accept="image/*" capture="environment" class="oculto">
+            <span id="fotoStatus" style="font-size:13px;color:var(--muted)">Tire a foto do pedido: os campos são preenchidos e você confere antes de salvar.</span>
+          </div>
           <div class="form2">
             <div class="full"><label for="agNome">Nome completo <span class="req">*</span></label><input id="agNome" type="text" required autocapitalize="words"></div>
             <div><label for="agNasc">Nascimento <span class="req">*</span></label><input id="agNasc" type="text" inputmode="numeric" placeholder="dd/mm/aaaa" maxlength="10" required></div>
@@ -121,10 +126,10 @@
             <div><label for="agExame">Exame <span class="req">*</span></label><select id="agExame"><option value="EDA">Endoscopia (EDA)</option><option value="COLONO">Colonoscopia</option><option value="AMBOS">EDA + Colonoscopia</option><option value="RSC">Retossigmoidoscopia</option><option value="PEG">Gastrostomia (PEG)</option><option value="TROCA-PEG">Troca de PEG</option><option value="CPRE">CPRE</option></select></div>
             <div><label for="agData">Data do exame <span class="req">*</span></label><input id="agData" type="text" inputmode="numeric" placeholder="dd/mm/aaaa" maxlength="10" required></div>
             <div id="agHospBox" class="full oculto"><label for="agHosp">Hospital <span class="req">*</span></label><select id="agHosp"></select></div>
-            <div><label for="agConv">Convênio</label><input id="agConv" type="text"></div>
+            <div><label for="agConv">Convênio</label><input id="agConv" type="text" list="dlConv" autocomplete="off"><datalist id="dlConv"></datalist></div>
             <div><label for="agPront">Prontuário / atendimento</label><input id="agPront" type="text" inputmode="numeric"></div>
             <div><label for="agTel">Telefone</label><input id="agTel" type="text" inputmode="tel"></div>
-            <div><label for="agSolic">Médico solicitante</label><input id="agSolic" type="text" autocapitalize="words"></div>
+            <div><label for="agSolic">Médico solicitante</label><input id="agSolic" type="text" autocapitalize="words" list="dlSolic" autocomplete="off"><datalist id="dlSolic"></datalist></div>
             <div class="full"><label for="agInd" id="agIndLabel">Indicação</label><input id="agInd" type="text"></div>
             <div class="full oculto" id="agIndColBox"><label for="agIndCol">Indicação da colonoscopia</label><input id="agIndCol" type="text" placeholder="Vazia = a mesma da EDA"></div>
             <div class="full"><label for="agObs">Observação</label><textarea id="agObs" placeholder="Ex.: cadeirante, alergia, acompanhante…"></textarea></div>
@@ -364,6 +369,7 @@
   function prepararAgenda(user) {
     meuHospital = (user.app_metadata && user.app_metadata.hospital) || '';
     meuEmail = user.email || '';
+    carregarSugestoes();
     sb.from('hospitais').select('hospital').then(function (r) {
       hospitaisAg = (r.data || []).map(function (x) { return x.hospital; });
       if (meuHospital) hospitaisAg = [meuHospital];
@@ -381,8 +387,70 @@
   }
   $('hospAg').addEventListener('change', function () { try { localStorage.setItem('painel.hospAg', this.value); } catch (e) {} });
 
+  // Convênios e solicitantes já usados: autocompletar
+  function carregarSugestoes() {
+    sb.from('agenda_sugestoes').select('tipo,valor').order('usos', { ascending: false }).limit(400).then(function (r) {
+      var conv = $('dlConv'), sol = $('dlSolic'); conv.innerHTML = ''; sol.innerHTML = '';
+      (r.data || []).forEach(function (x) {
+        var o = document.createElement('option'); o.value = x.valor; (x.tipo === 'convenio' ? conv : sol).appendChild(o);
+      });
+    });
+  }
+  function guardarSugestao(tipo, valor) {
+    valor = String(valor || '').trim(); if (!valor) return;
+    sb.from('agenda_sugestoes').select('usos').eq('tipo', tipo).eq('valor', valor).maybeSingle().then(function (r) {
+      if (r.data) sb.from('agenda_sugestoes').update({ usos: (r.data.usos || 0) + 1, atualizado_em: new Date().toISOString() }).eq('tipo', tipo).eq('valor', valor).then(function () {});
+      else sb.from('agenda_sugestoes').insert({ tipo: tipo, valor: valor }).then(function () {});
+    });
+  }
+
+  // Foto do pedido médico → campos do formulário (lê no servidor; a secretária confere antes de salvar)
+  function redimensionar(file, max) {
+    return new Promise(function (res, rej) {
+      var url = URL.createObjectURL(file); var img = new Image();
+      img.onload = function () {
+        var w = img.naturalWidth, h = img.naturalHeight, esc = Math.min(1, max / Math.max(w, h));
+        var c = document.createElement('canvas'); c.width = Math.round(w * esc); c.height = Math.round(h * esc);
+        c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+        URL.revokeObjectURL(url);
+        res(c.toDataURL('image/jpeg', 0.85).split(',')[1]);
+      };
+      img.onerror = function () { URL.revokeObjectURL(url); rej(new Error('não deu para abrir a imagem')); };
+      img.src = url;
+    });
+  }
+  var MAPA_EXAME = { EDA: 'EDA', COLONO: 'COLONO', AMBOS: 'AMBOS', RSC: 'RSC', PEG: 'PEG', 'TROCA-PEG': 'TROCA-PEG', CPRE: 'CPRE' };
+  $('agFoto').addEventListener('change', function () {
+    var f = this.files && this.files[0]; this.value = '';
+    if (!f) return;
+    var st = $('fotoStatus'); st.textContent = 'Lendo o pedido…'; st.style.color = 'var(--ink)';
+    redimensionar(f, 1600).then(function (b64) {
+      return sb.functions.invoke('ler-pedido', { body: { imagem: b64, tipo: 'image/jpeg' } });
+    }).then(function (r) {
+      if (r.error) {
+        var msg = r.error.message || String(r.error);
+        return r.error.context && r.error.context.json ? r.error.context.json().then(function (j) { throw new Error(j.erro || msg); }) : Promise.reject(new Error(msg));
+      }
+      var d = r.data || {};
+      if (d.erro) throw new Error(d.erro);
+      var preenchidos = 0;
+      function por(id, v) { if (v && String(v).trim()) { $(id).value = String(v).trim(); preenchidos++; } }
+      por('agNome', d.paciente);
+      if (d.nascimento && /^\d{4}-\d{2}-\d{2}$/.test(d.nascimento)) por('agNasc', br(d.nascimento));
+      if (d.sexo === 'M' || d.sexo === 'F') { $('agSexo').value = d.sexo; preenchidos++; }
+      if (d.exame && MAPA_EXAME[d.exame]) { $('agExame').value = MAPA_EXAME[d.exame]; $('agExame').dispatchEvent(new Event('change')); preenchidos++; }
+      por('agConv', d.convenio); por('agPront', d.atendimento); por('agSolic', d.solicitante); por('agInd', d.indicacao); por('agTel', d.telefone);
+      if (d.exame_data && /^\d{4}-\d{2}-\d{2}$/.test(d.exame_data) && d.exame_data >= hojeIso()) por('agData', br(d.exame_data));
+      st.textContent = preenchidos ? 'Pedido lido: confira os campos (principalmente nome e nascimento) antes de salvar.' : 'Não consegui ler o pedido nessa foto. Tente de novo mais perto, sem sombra.';
+      st.style.color = preenchidos ? 'var(--ok)' : 'var(--warn)';
+    }).catch(function (e) {
+      st.textContent = 'Não deu para ler: ' + (e && e.message ? e.message : e); st.style.color = 'var(--warn)';
+    });
+  });
+
   function abrirForm(item) {
     $('formAgCard').classList.remove('oculto'); $('msgAg').classList.add('oculto');
+    $('fotoStatus').textContent = 'Tire a foto do pedido: os campos são preenchidos e você confere antes de salvar.'; $('fotoStatus').style.color = 'var(--muted)';
     $('agId').value = item ? item.id : '';
     $('agNome').value = item ? item.paciente : '';
     $('agNasc').value = item ? br(item.nascimento) : '';
@@ -433,6 +501,8 @@
     q.then(function (r) {
       $('agSalvar').disabled = false;
       if (r.error) return msgAg('Não salvou: ' + r.error.message, true);
+      guardarSugestao('convenio', reg.convenio); guardarSugestao('solicitante', reg.solicitante);
+      setTimeout(carregarSugestoes, 800);
       fecharForm();
       if (dataEx !== diaAgIso()) setDiaAg(dataEx);
       carregarAgenda();
